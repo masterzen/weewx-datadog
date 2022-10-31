@@ -23,6 +23,8 @@ import re
 import sys
 from distutils.version import StrictVersion
 import http.client as http_client
+import requests
+
 
 from datadog import initialize, api, statsd
 
@@ -158,7 +160,7 @@ class DatadogThread(weewx.restx.RESTThread):
     DEFAULT_POST_INTERVAL = 10
     DEFAULT_TIMEOUT = 60
     DEFAULT_MAX_TRIES = 3
-    DEFAULT_RETRY_WAIT = 5
+    DEFAULT_RETRY_WAIT = 1
     DEFAULT_TAGS = []
     CAMEL_CASE_PATTERN = re.compile(r'(?<!^)(?=[A-Z])')
 
@@ -242,7 +244,36 @@ class DatadogThread(weewx.restx.RESTThread):
             metrics.append(
                 {'metric': metric_name, 'type': 'gauge', 'points': (record['dateTime'], _value)})
 
-        result = api.metrics.Metric.send(metrics=metrics, tags=self.tags)
+        self.send_with_retries(metrics, self.tags)
+    
+
+    def send_with_retries(self, metrics, tags):
+        # Retry up to max_tries times:
+        for _count in range(self.max_tries):
+            try:
+                if _count:
+                    # If this is not the first time through, sleep a bit before retrying
+                    time.sleep(self.retry_wait)
+
+                _response = api.metrics.Metric.send(metrics=metrics, tags=tags)
+
+                loginf("response: {}" % _response)
+                if isinstance(_response, dict):
+                    if _response and (("errors" in _response and len(_response["errors"]) == 0) or (not "errors" in _response)):
+                        return
+                else:
+                    return
+            except api.exceptions.HTTPError as e:
+                # An exception was thrown. By default, log it and try again.
+                # Provide method for derived classes to behave otherwise if
+                # necessary.
+                self.handle_exception(e, _count + 1)
+        else:
+            # This is executed only if the loop terminates normally, meaning
+            # the upload failed max_tries times. Raise an exception. Caller
+            # can decide what to do with it.
+            raise weewx.restx.FailedPost("Failed upload after %d tries" % self.max_tries)
+
 
     def process_record(self, record, dbmanager):
 
